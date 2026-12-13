@@ -8,9 +8,51 @@
 #  Keep this file ASCII-only: PowerShell 5.1 reads a BOM-less .ps1 as
 #  ANSI, so an accented character here would corrupt the script.
 # ============================================================
+#  -Quiet: run by the widget's Update entry. No window, no prompt; every
+#  step and any failure goes to the widget's log instead.
+# ============================================================
+param([switch]$Quiet)
+
+# Builds 2026.09.13 to 2026.12.15 start this script as a plain powershell.exe
+# from the elevated widget. With Windows Terminal as the default terminal that
+# console never shows, and the script used to sit stuck on its first output
+# line - the Update entry looked dead. So the first thing it does, before
+# printing anything, is restart itself with no console at all, exactly the way
+# newer widgets launch it. A newer widget passes -Quiet and skips this.
+if (-not $Quiet) {
+    try {
+        $self = Get-CimInstance Win32_Process -Filter "ProcessId=$PID" -ErrorAction Stop
+        $parent = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $self.ParentProcessId) -ErrorAction Stop
+        if ($parent.Name -eq 'SystemWidget.exe') {
+            $relaunch = New-Object System.Diagnostics.ProcessStartInfo
+            $relaunch.FileName = 'powershell.exe'
+            $relaunch.Arguments = '-NoProfile -ExecutionPolicy Bypass -File "' + $MyInvocation.MyCommand.Path + '" -Quiet'
+            $relaunch.UseShellExecute = $false
+            $relaunch.CreateNoWindow = $true
+            [void][System.Diagnostics.Process]::Start($relaunch)
+            exit 0
+        }
+    } catch { }
+}
+
 $ErrorActionPreference = 'Stop'
+$logFile = Join-Path $env:APPDATA 'SystemWidget\log.txt'
+
+function Note($message) {
+    Write-Host $message
+    if ($Quiet) {
+        try {
+            New-Item -ItemType Directory -Force -Path (Split-Path $logFile) | Out-Null
+            Add-Content -Path $logFile -Value ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + '  install: ' + $message.Trim())
+        } catch { }
+    }
+}
 
 function Fail($message) {
+    if ($Quiet) {
+        Note ('FAILED - ' + $message)
+        exit 1
+    }
     Write-Host "`n[ERROR] $message" -ForegroundColor Red
     Read-Host 'Press Enter to close'
     exit 1
@@ -41,7 +83,7 @@ try {
         Fail 'This script must run as administrator (use Installer.bat).'
     }
 
-    Write-Host '1/8 Stopping running instances...'
+    Note '1/8 Stopping running instances...'
     Get-Process -Name 'SystemWidget' -ErrorAction SilentlyContinue |
         Stop-Process -Force -ErrorAction SilentlyContinue
     # Builds up to 2026.12.14 could leave installers stuck in an invisible
@@ -64,7 +106,7 @@ try {
     # sc.exe stop asks and returns; sc.exe delete succeeds even on a service
     # that refuses to stop, in which case Windows finishes the removal at the
     # next reboot. Either way the driver is gone and cannot be loaded again.
-    Write-Host '2/8 Removing the old WinRing0 driver, if present...'
+    Note '2/8 Removing the old WinRing0 driver, if present...'
     $legacyService = Get-Service -Name 'R0SystemWidget' -ErrorAction SilentlyContinue
     if ($legacyService) {
         & sc.exe stop 'R0SystemWidget' | Out-Null
@@ -72,10 +114,10 @@ try {
         & sc.exe delete 'R0SystemWidget' | Out-Null
         $stillThere = Get-Service -Name 'R0SystemWidget' -ErrorAction SilentlyContinue
         if ($stillThere) {
-            Write-Host '      service R0SystemWidget marked for removal (completes at the next reboot).'
+            Note '      service R0SystemWidget marked for removal (completes at the next reboot).'
         }
         else {
-            Write-Host '      service R0SystemWidget deleted.'
+            Note '      service R0SystemWidget deleted.'
         }
     }
     # The .sys file stays locked while the service sits in STOP_PENDING, so a
@@ -93,13 +135,13 @@ public static extern bool MoveFileEx(string existing, string newName, int flags)
 '@ -ErrorAction Stop
                 # 4 = MOVEFILE_DELAY_UNTIL_REBOOT, a null target means delete
                 if ([Win32.Files]::MoveFileEx($legacySys, $null, 4)) {
-                    Write-Host '      SystemWidget.sys will be deleted at the next reboot.'
+                    Note '      SystemWidget.sys will be deleted at the next reboot.'
                 }
             } catch { }
         }
     }
 
-    Write-Host '3/8 Building...'
+    Note '3/8 Building...'
     $framework = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319'
     if (-not (Test-Path (Join-Path $framework 'csc.exe'))) {
         $framework = Join-Path $env:WINDIR 'Microsoft.NET\Framework\v4.0.30319'
@@ -126,7 +168,7 @@ public static extern bool MoveFileEx(string existing, string newName, int flags)
         Fail 'Build failed (see messages above).'
     }
 
-    Write-Host '4/8 Local signing certificate...'
+    Note '4/8 Local signing certificate...'
     $subject = 'CN=SystemWidget Local'
     $certificate = Get-ChildItem Cert:\LocalMachine\My -ErrorAction SilentlyContinue |
         Where-Object { $_.Subject -eq $subject -and $_.HasPrivateKey } |
@@ -136,7 +178,7 @@ public static extern bool MoveFileEx(string existing, string newName, int flags)
             -CertStoreLocation 'Cert:\LocalMachine\My' -NotAfter (Get-Date).AddYears(10)
     }
 
-    Write-Host '5/8 Trusting the certificate...'
+    Note '5/8 Trusting the certificate...'
     $certificateFile = Join-Path $env:TEMP 'SystemWidgetLocal.cer'
     Export-Certificate -Cert $certificate -FilePath $certificateFile | Out-Null
     Import-Certificate -FilePath $certificateFile `
@@ -145,7 +187,7 @@ public static extern bool MoveFileEx(string existing, string newName, int flags)
         -CertStoreLocation 'Cert:\LocalMachine\TrustedPublisher' | Out-Null
     Remove-Item $certificateFile -Force -ErrorAction SilentlyContinue
 
-    Write-Host '6/8 Signing and installing...'
+    Note '6/8 Signing and installing...'
     $signature = Set-AuthenticodeSignature -FilePath $temporaryExe `
         -Certificate $certificate -HashAlgorithm SHA256
     if ($signature.Status -ne 'Valid') {
@@ -163,7 +205,7 @@ public static extern bool MoveFileEx(string existing, string newName, int flags)
     # checked before anything executes: exact SHA-256 of the pinned release,
     # then the Authenticode signature. Without PawnIO the widget still runs -
     # the CPU thermometer simply stays blank.
-    Write-Host '7/8 CPU sensor driver (PawnIO)...'
+    Note '7/8 CPU sensor driver (PawnIO)...'
     $pawnKeys = @(
         'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\PawnIO',
         'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\PawnIO'
@@ -173,7 +215,7 @@ public static extern bool MoveFileEx(string existing, string newName, int flags)
         if (Test-Path $pawnKey) { $pawnInstalled = $true }
     }
     if ($pawnInstalled) {
-        Write-Host '      already installed.'
+        Note '      PawnIO already installed.'
     }
     else {
         $pawnUrl = 'https://github.com/namazso/PawnIO.Setup/releases/download/2.2.0/PawnIO_setup.exe'
@@ -192,10 +234,10 @@ public static extern bool MoveFileEx(string existing, string newName, int flags)
             if ($run.ExitCode -ne 0 -and $run.ExitCode -ne 3010) {
                 throw ('installer returned ' + $run.ExitCode)
             }
-            Write-Host '      installed.'
+            Note '      PawnIO installed.'
         }
         catch {
-            Write-Host ('      skipped (' + $_.Exception.Message + ').') -ForegroundColor Yellow
+            Note ('      PawnIO skipped (' + $_.Exception.Message + ').')
             Write-Host '      CPU thermometer stays blank; install PawnIO from https://pawnio.eu to enable it.'
         }
         finally {
@@ -203,10 +245,14 @@ public static extern bool MoveFileEx(string existing, string newName, int flags)
         }
     }
 
-    Write-Host '8/8 Starting...'
+    Note '8/8 Starting...'
     # Started from this elevated script, the widget gets the administrator
     # rights the embedded sensor library needs to read the CPU temperature.
     Start-Process (Join-Path $destinationDirectory 'SystemWidget.exe')
+    if ($Quiet) {
+        Note 'done - new version started'
+        exit 0
+    }
     Write-Host "`n[OK] System Widget is installed and running." -ForegroundColor Green
     Write-Host 'Right-click the widget for language, opacity, autostart and quit.'
     Read-Host 'Press Enter to close'

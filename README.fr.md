@@ -158,6 +158,16 @@ Le menu des langues et le fichier de configuration sont tous deux pilotés par
 
 ## En cas de problème
 
+**Mise à jour disponible, mais le clic semble ne rien faire (versions
+2026.12.13 à 2026.12.15).** Sous Windows 11 avec Windows Terminal comme
+terminal par défaut, ces versions lançaient l'installateur dans une console qui
+ne s'affichait jamais. Les installateurs récents le détectent et continuent sans
+fenêtre : le clic marche donc en général quand même, le widget disparaît
+quelques secondes puis revient à jour. Sinon, double-cliquez une fois
+`Installer.bat` depuis le ZIP (voir [Installation](#installation)). Depuis
+2026.12.16, les mises à jour se font sans aucune fenêtre et repassent d'elles-
+mêmes par une fenêtre visible si jamais elles se bloquent.
+
 **GPU et VRAM affichent `--`.** `nvidia-smi` est introuvable ou n'a rien
 renvoyé. Le widget le cherche dans `System32` puis dans
 `Program Files\NVIDIA Corporation\NVSMI`, avant de se rabattre sur le `PATH`.

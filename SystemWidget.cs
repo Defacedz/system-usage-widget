@@ -278,7 +278,7 @@ namespace SystemWidgetApp
     public static class Updates
     {
         // Bump this when publishing.
-        public const string Version = "2026.12.15";
+        public const string Version = "2026.12.16";
 
         const string SourceUrl = "https://raw.githubusercontent.com/Defacedz/system-usage-widget/main/SystemWidget.cs";
         const string ArchiveUrl = "https://github.com/Defacedz/system-usage-widget/archive/refs/heads/main.zip";
@@ -353,22 +353,41 @@ namespace SystemWidgetApp
                     if (!File.Exists(installer)) { Log.Write("update: Installer.ps1 missing from archive"); return; }
 
                     KillStaleInstallers();
+                    string args = "-NoProfile -ExecutionPolicy Bypass -File \"" + installer + "\"";
 
-                    // conhost.exe hosts the installer explicitly. Started
-                    // straight as powershell.exe, its console was handed to
-                    // Windows Terminal (the default terminal) - and from this
-                    // elevated uiAccess process that hand-off silently fails:
-                    // the installer ran in an invisible window, stuck on its
-                    // first line, and the Update button looked dead
-                    // (2026-12-13: two hidden installers found, both stuck).
+                    // Attempt 1: no window at all. The installer runs with
+                    // -Quiet (no prompt, every step in the log), the widget
+                    // vanishes, and the new version comes back on its own.
+                    // A window-less process gets no console to hand over to
+                    // Windows Terminal, so the failure of 2026-12-13 - an
+                    // installer stuck in an invisible console - cannot occur.
+                    bool elevated = new System.Security.Principal.WindowsPrincipal(
+                        System.Security.Principal.WindowsIdentity.GetCurrent())
+                        .IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator);
+                    var quiet = elevated
+                        ? new ProcessStartInfo("powershell.exe", args + " -Quiet")
+                          { UseShellExecute = false, CreateNoWindow = true }
+                        : new ProcessStartInfo("powershell.exe", args + " -Quiet")
+                          { UseShellExecute = true, Verb = "runas", WindowStyle = ProcessWindowStyle.Hidden };
+                    Process.Start(quiet);
+                    Log.Write("update: installer started without a window");
+
+                    // Watchdog - the guarantee that no single failure can lock
+                    // anyone out of updates again. A working installer kills
+                    // this process within seconds (its step 1). Still alive
+                    // after 90 s means it did not take over: say so, clear it,
+                    // and run the installer again in a visible console, where
+                    // any problem shows instead of hiding.
+                    Thread.Sleep(90000);
+                    Log.Write("update: installer did not take over after 90 s - retrying in a visible window");
+                    KillStaleInstallers();
                     Process.Start(new ProcessStartInfo
                     {
                         FileName = "conhost.exe",
-                        Arguments = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"" + installer + "\"",
-                        Verb = "runas",          // one UAC prompt when not already elevated
+                        Arguments = "powershell.exe " + args,
+                        Verb = "runas",
                         UseShellExecute = true
                     });
-                    Log.Write("update: installer launched");
                 }
                 catch (Exception e) { Log.Write("update failed: " + e.Message); }
             });

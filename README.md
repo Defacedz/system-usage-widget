@@ -151,6 +151,15 @@ welcome.
 
 ## Troubleshooting
 
+**Update available, but clicking it seems to do nothing (versions 2026.12.13
+to 2026.12.15).** On Windows 11 with Windows Terminal as the default terminal,
+those versions started the installer in a console that never appeared. Newer
+installers detect that and carry on without a window, so the click usually
+works after all: the widget disappears for a few seconds and comes back
+updated. If it does not, double-click `Installer.bat` once from the ZIP
+(see [Install](#install)). From 2026.12.16 on, updates run without any window
+and fall back to a visible one by themselves if they ever stall.
+
 **GPU and VRAM show `--`.** `nvidia-smi` was not found or returned nothing.
 The widget looks in `System32` and in `Program Files\NVIDIA Corporation\NVSMI`,
 then falls back to `PATH`. On a non-NVIDIA card this is expected. Hover the
