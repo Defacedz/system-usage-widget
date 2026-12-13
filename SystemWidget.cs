@@ -1372,10 +1372,14 @@ namespace SystemWidgetApp
             catch { return "?"; }
         }
 
+        // Full-screen windows that are overlays, never something to step aside
+        // for: screenshot tools selecting a region, and the transparent
+        // full-screen layers of the NVIDIA overlay and the Xbox Game Bar.
         static readonly string[] CaptureTools =
         {
             "ShareX", "SnippingTool", "ScreenClippingHost", "ScreenSketch",
-            "Greenshot", "Lightshot", "PicPick", "Snagit32", "SnagitEditor", "Flameshot"
+            "Greenshot", "Lightshot", "PicPick", "Snagit32", "SnagitEditor", "Flameshot",
+            "NVIDIA Overlay", "NVIDIA Share", "GameBar", "GameBarFTServer", "XboxGameBarWidgets"
         };
 
         static bool IsCaptureTool(string owner)
