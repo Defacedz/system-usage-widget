@@ -44,6 +44,12 @@ try {
     Write-Host '1/8 Stopping running instances...'
     Get-Process -Name 'SystemWidget' -ErrorAction SilentlyContinue |
         Stop-Process -Force -ErrorAction SilentlyContinue
+    # Builds up to 2026.12.14 could leave installers stuck in an invisible
+    # console (the Windows Terminal hand-off failed from the elevated widget).
+    # Clear any that are still waiting, so they never wake up and race us.
+    Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -like '*systemwidget-update*Installer.ps1*' } |
+        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
     Start-Sleep -Milliseconds 400
 
     # Builds up to 2026.08.24 embedded LibreHardwareMonitor 0.9.3, which

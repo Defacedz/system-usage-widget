@@ -278,7 +278,7 @@ namespace SystemWidgetApp
     public static class Updates
     {
         // Bump this when publishing.
-        public const string Version = "2026.12.14";
+        public const string Version = "2026.12.15";
 
         const string SourceUrl = "https://raw.githubusercontent.com/Defacedz/system-usage-widget/main/SystemWidget.cs";
         const string ArchiveUrl = "https://github.com/Defacedz/system-usage-widget/archive/refs/heads/main.zip";
@@ -350,17 +350,55 @@ namespace SystemWidgetApp
 
                     System.IO.Compression.ZipFile.ExtractToDirectory(zip, work);
                     string installer = Path.Combine(work, "system-usage-widget-main", "Installer.ps1");
-                    if (!File.Exists(installer)) return;
+                    if (!File.Exists(installer)) { Log.Write("update: Installer.ps1 missing from archive"); return; }
+
+                    KillStaleInstallers();
+
+                    // conhost.exe hosts the installer explicitly. Started
+                    // straight as powershell.exe, its console was handed to
+                    // Windows Terminal (the default terminal) - and from this
+                    // elevated uiAccess process that hand-off silently fails:
+                    // the installer ran in an invisible window, stuck on its
+                    // first line, and the Update button looked dead
+                    // (2026-12-13: two hidden installers found, both stuck).
                     Process.Start(new ProcessStartInfo
                     {
-                        FileName = "powershell.exe",
-                        Arguments = "-NoProfile -ExecutionPolicy Bypass -File \"" + installer + "\"",
-                        Verb = "runas",          // one UAC prompt, as before
+                        FileName = "conhost.exe",
+                        Arguments = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"" + installer + "\"",
+                        Verb = "runas",          // one UAC prompt when not already elevated
                         UseShellExecute = true
                     });
+                    Log.Write("update: installer launched");
                 }
-                catch { }
+                catch (Exception e) { Log.Write("update failed: " + e.Message); }
             });
+        }
+
+        // Installers this widget launched earlier and that never finished -
+        // the invisible ones above. Clicking Update again clears them first,
+        // so two installers never race each other.
+        static void KillStaleInstallers()
+        {
+            try
+            {
+                int self = Process.GetCurrentProcess().Id;
+                using (var search = new System.Management.ManagementObjectSearcher(
+                    "SELECT ProcessId, Name FROM Win32_Process WHERE ParentProcessId = " + self))
+                {
+                    foreach (System.Management.ManagementObject child in search.Get())
+                    {
+                        string name = (child["Name"] as string ?? "").ToLowerInvariant();
+                        if (name != "powershell.exe" && name != "conhost.exe") continue;
+                        try
+                        {
+                            Process.GetProcessById(Convert.ToInt32(child["ProcessId"])).Kill();
+                            Log.Write("update: stopped a stuck earlier installer (" + name + ")");
+                        }
+                        catch { }
+                    }
+                }
+            }
+            catch { }
         }
     }
 
