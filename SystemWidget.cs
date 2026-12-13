@@ -278,7 +278,7 @@ namespace SystemWidgetApp
     public static class Updates
     {
         // Bump this when publishing.
-        public const string Version = "2026.12.13";
+        public const string Version = "2026.12.14";
 
         const string SourceUrl = "https://raw.githubusercontent.com/Defacedz/system-usage-widget/main/SystemWidget.cs";
         const string ArchiveUrl = "https://github.com/Defacedz/system-usage-widget/archive/refs/heads/main.zip";
@@ -524,8 +524,105 @@ namespace SystemWidgetApp
             return "nvidia-smi.exe";
         }
 
+        // ---------- NVML: the driver's own library, no process per reading ----------
+        // nvidia-smi is a separate program started once per second. With the
+        // CPU at 100 % just starting it took 3 to 5 seconds (log, 2026-12-13),
+        // so the GPU gauges kept blanking exactly when the machine was busy.
+        // nvidia-smi itself is only a front-end to nvml.dll, which ships with
+        // every NVIDIA driver (System32): asking it directly costs
+        // microseconds and no process at all. nvidia-smi stays as fallback.
+        [DllImport("nvml.dll")] static extern int nvmlInit_v2();
+        [DllImport("nvml.dll")] static extern int nvmlDeviceGetHandleByIndex_v2(uint index, out IntPtr device);
+        [DllImport("nvml.dll")] static extern int nvmlDeviceGetUtilizationRates(IntPtr device, out NvmlUtilization rates);
+        [DllImport("nvml.dll")] static extern int nvmlDeviceGetMemoryInfo(IntPtr device, out NvmlMemory memory);
+        [DllImport("nvml.dll")] static extern int nvmlDeviceGetMemoryInfo_v2(IntPtr device, ref NvmlMemoryV2 memory);
+        [DllImport("nvml.dll")] static extern int nvmlDeviceGetPowerUsage(IntPtr device, out uint milliwatts);
+        [DllImport("nvml.dll")] static extern int nvmlDeviceGetEnforcedPowerLimit(IntPtr device, out uint milliwatts);
+        [DllImport("nvml.dll")] static extern int nvmlDeviceGetTemperature(IntPtr device, int sensor, out uint celsius);
+
+        [StructLayout(LayoutKind.Sequential)] struct NvmlUtilization { public uint Gpu, Memory; }
+        [StructLayout(LayoutKind.Sequential)] struct NvmlMemory { public ulong Total, Free, Used; }
+        // v2 leaves out the memory the driver reserves for itself, which is
+        // what nvidia-smi reports as "used" - v1 read about 250 MB higher.
+        [StructLayout(LayoutKind.Sequential)] struct NvmlMemoryV2 { public uint Version; public ulong Total, Reserved, Free, Used; }
+        static bool _nvmlNoV2;
+
+        static IntPtr _nvmlDevice = IntPtr.Zero;
+        static bool _nvmlBroken;
+
+        static bool ReadGpuNvml(Snapshot snapshot)
+        {
+            if (_nvmlBroken) return false;
+            try
+            {
+                if (_nvmlDevice == IntPtr.Zero)
+                {
+                    if (nvmlInit_v2() != 0 || nvmlDeviceGetHandleByIndex_v2(0, out _nvmlDevice) != 0)
+                    {
+                        _nvmlBroken = true;
+                        _nvmlDevice = IntPtr.Zero;
+                        Log.Write("NVML unavailable, using nvidia-smi");
+                        return false;
+                    }
+                    Log.Write("GPU read through NVML");
+                }
+                NvmlUtilization rates;
+                bool haveLoad = nvmlDeviceGetUtilizationRates(_nvmlDevice, out rates) == 0;
+                NvmlMemory memory = new NvmlMemory();
+                bool haveMemory = false;
+                if (!_nvmlNoV2)
+                {
+                    try
+                    {
+                        var v2 = new NvmlMemoryV2();
+                        v2.Version = (uint)Marshal.SizeOf(typeof(NvmlMemoryV2)) | (2u << 24);
+                        if (nvmlDeviceGetMemoryInfo_v2(_nvmlDevice, ref v2) == 0 && v2.Total > 0)
+                        {
+                            memory.Total = v2.Total; memory.Used = v2.Used; memory.Free = v2.Free;
+                            haveMemory = true;
+                        }
+                    }
+                    catch (EntryPointNotFoundException) { _nvmlNoV2 = true; }
+                }
+                if (!haveMemory)
+                    haveMemory = nvmlDeviceGetMemoryInfo(_nvmlDevice, out memory) == 0 && memory.Total > 0;
+                if (!haveLoad && !haveMemory) return false;
+
+                snapshot.GpuAvailable = true;
+                snapshot.GpuLoadPct = haveLoad ? Clamp(rates.Gpu) : 0;
+                snapshot.VramKnown = haveMemory;
+                if (haveMemory)
+                {
+                    snapshot.VramUsedMb = memory.Used / 1048576.0;
+                    snapshot.VramTotalMb = memory.Total / 1048576.0;
+                    snapshot.VramPct = Clamp(100.0 * memory.Used / memory.Total);
+                }
+                uint draw = 0, cap = 0;
+                snapshot.GpuPowerKnown = nvmlDeviceGetPowerUsage(_nvmlDevice, out draw) == 0 &&
+                                         nvmlDeviceGetEnforcedPowerLimit(_nvmlDevice, out cap) == 0 && cap > 0;
+                if (snapshot.GpuPowerKnown)
+                {
+                    snapshot.GpuWatts = draw / 1000.0;
+                    snapshot.GpuPowerLimit = cap / 1000.0;
+                    snapshot.GpuPowerPct = Clamp(100.0 * draw / cap);
+                }
+                uint celsius;
+                if (nvmlDeviceGetTemperature(_nvmlDevice, 0, out celsius) == 0) snapshot.GpuTempC = celsius;
+                return true;
+            }
+            catch (Exception e)
+            {
+                // DllNotFoundException on a machine without an NVIDIA driver,
+                // EntryPointNotFoundException on a very old one.
+                _nvmlBroken = true;
+                Log.Write("NVML unavailable (" + e.GetType().Name + "), using nvidia-smi");
+                return false;
+            }
+        }
+
         static void ReadGpu(Snapshot snapshot)
         {
+            if (ReadGpuNvml(snapshot)) return;
             string raw = null;
             try
             {
@@ -547,11 +644,13 @@ namespace SystemWidgetApp
                     // after: a hung nvidia-smi (common with the GPU at 100 %)
                     // blocked on ReadLine forever and the 3-second limit never
                     // applied. The read itself is now what gets the deadline.
+                    // 8 s: it runs on its own worker now, so waiting freezes
+                    // nothing - and under full CPU load it needs 3 to 5 s.
                     var line = process.StandardOutput.ReadLineAsync();
-                    if (!line.Wait(3000))
+                    if (!line.Wait(8000))
                     {
                         try { process.Kill(); } catch { }
-                        snapshot.GpuDiag = "nvidia-smi did not answer within 3 s";
+                        snapshot.GpuDiag = "nvidia-smi did not answer within 8 s";
                         return;
                     }
                     raw = line.Result;
@@ -694,13 +793,14 @@ namespace SystemWidgetApp
         // second no matter what, and the GPU gauges show the latest answer -
         // but never one older than GpuStaleSeconds: past that they show "--"
         // with the reason, a stale number being worse than none.
-        const int GpuStaleSeconds = 5;
+        const int GpuStaleSeconds = 10;
         static readonly object GpuGate = new object();
         static Snapshot _gpuLast;
         static DateTime _gpuLastAt = DateTime.MinValue;
         static string _gpuDiag;
         static int _gpuBusy;
         static bool _gpuStaleLogged;
+        static bool _gpuSlowLogged;
 
         static void KickGpu()
         {
@@ -712,14 +812,16 @@ namespace SystemWidgetApp
                 try { ReadGpu(reading); }
                 catch (Exception e) { reading.GpuDiag = "nvidia-smi: " + e.Message; }
                 clock.Stop();
-                if (clock.ElapsedMilliseconds > 1500 || !reading.GpuAvailable)
+                if ((clock.ElapsedMilliseconds > 1500 || !reading.GpuAvailable) && !_gpuSlowLogged)
                     Log.Write("nvidia-smi took " + clock.ElapsedMilliseconds + " ms" +
                               (reading.GpuAvailable ? "" : " - " + reading.GpuDiag));
+                // One line per slow streak, not one every few seconds.
+                _gpuSlowLogged = clock.ElapsedMilliseconds > 1500 || !reading.GpuAvailable;
                 lock (GpuGate)
                 {
                     if (reading.GpuAvailable)
                     {
-                        if (_gpuStaleLogged) Log.Write("nvidia-smi answering again");
+                        if (_gpuStaleLogged) Log.Write("GPU readings back");
                         _gpuLast = reading;
                         _gpuLastAt = DateTime.UtcNow;
                         _gpuStaleLogged = false;
@@ -741,8 +843,7 @@ namespace SystemWidgetApp
                     target.GpuAvailable = false;
                     if (_gpuLast != null && !_gpuStaleLogged)
                     {
-                        Log.Write("GPU gauges blanked: no answer from nvidia-smi for " +
-                                  GpuStaleSeconds + " s");
+                        Log.Write("GPU gauges blanked: no GPU reading for " + GpuStaleSeconds + " s");
                         _gpuStaleLogged = true;
                     }
                     target.GpuDiag = _gpuLast == null && _gpuDiag == null
@@ -1009,6 +1110,7 @@ namespace SystemWidgetApp
         struct MonitorInfo { public int Size; public Rect Monitor, Work; public uint Flags; }
 
         [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr handle, out uint processId);
         [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr handle, out Rect rect);
         [DllImport("user32.dll")] static extern IntPtr MonitorFromWindow(IntPtr handle, uint flags);
         [DllImport("user32.dll")] static extern bool GetMonitorInfo(IntPtr monitor, ref MonitorInfo info);
@@ -1251,22 +1353,67 @@ namespace SystemWidgetApp
         }
 
         bool _menuOpen;
+        DateTime _fullScreenSince = DateTime.MinValue;
+
+        // "process.exe / WindowClass" of the foreground window, for the log.
+        static string ForegroundOwner()
+        {
+            try
+            {
+                IntPtr foreground = GetForegroundWindow();
+                uint pid;
+                GetWindowThreadProcessId(foreground, out pid);
+                var className = new StringBuilder(64);
+                GetClassName(foreground, className, className.Capacity);
+                string name = "?";
+                try { name = Process.GetProcessById((int)pid).ProcessName; } catch { }
+                return name + " / " + className;
+            }
+            catch { return "?"; }
+        }
+
+        static readonly string[] CaptureTools =
+        {
+            "ShareX", "SnippingTool", "ScreenClippingHost", "ScreenSketch",
+            "Greenshot", "Lightshot", "PicPick", "Snagit32", "SnagitEditor", "Flameshot"
+        };
+
+        static bool IsCaptureTool(string owner)
+        {
+            if (string.IsNullOrEmpty(owner)) return false;
+            foreach (string tool in CaptureTools)
+                if (owner.StartsWith(tool + " ", StringComparison.OrdinalIgnoreCase)) return true;
+            return false;
+        }
         DateTime _lastTopLog = DateTime.MinValue;
 
         void AssertTopMost()
         {
             if (_handle == IntPtr.Zero) return;
 
-            bool hide = (_config.HideFullScreen ?? true) && ForegroundIsFullScreen(_handle);
+            bool fullScreen = (_config.HideFullScreen ?? true) && ForegroundIsFullScreen(_handle);
+            string owner = fullScreen ? ForegroundOwner() : null;
+            // Screenshot tools paint a full-screen overlay while you select a
+            // region: hiding then made the widget vanish from the very screen
+            // being captured (log, 2026-12-13: hidden for one second).
+            if (fullScreen && IsCaptureTool(owner)) fullScreen = false;
+
+            // A full-screen window must stay in front for 2 s before the widget
+            // steps aside. Games stay for minutes; brief full-screen flashes
+            // no longer make it blink out.
+            if (!fullScreen) _fullScreenSince = DateTime.MinValue;
+            else if (_fullScreenSince == DateTime.MinValue) _fullScreenSince = DateTime.Now;
+            bool hide = fullScreen && (DateTime.Now - _fullScreenSince).TotalSeconds >= 2;
+
             if (hide != _hiddenForFullScreen)
             {
                 _hiddenForFullScreen = hide;
                 Visibility = hide ? Visibility.Hidden : Visibility.Visible;
-                Log.Write(hide ? "hidden: full-screen app in front" : "shown again");
+                Log.Write(hide ? "hidden: full-screen window in front (" + owner + ")" : "shown again");
             }
-            // Re-asserting topmost over a full-screen game can kick it out of
-            // its display mode or stutter it, so we stop entirely while hidden.
-            if (hide) return;
+            // While a full-screen window is pending, leave the z-order alone:
+            // re-asserting topmost over a game can stutter it.
+            if (fullScreen) return;
 
             // The blind NotTopMost/TopMost dance every 500 ms caused a visible
             // flicker (and fought the context menu). Re-assert only when the
