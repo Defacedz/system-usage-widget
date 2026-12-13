@@ -104,7 +104,7 @@ namespace SystemWidgetApp
 
         public string MenuRefresh, MenuMoveBottomLeft, MenuOpacity,
                       MenuStartWithWindows, MenuHideFullScreen, MenuLanguage,
-                      MenuRestart, MenuQuit;
+                      MenuRestart, MenuOpenLog, MenuQuit;
 
         public string MenuTheme, ThemeDark, ThemeIvory;   // appearance submenu
 
@@ -148,6 +148,7 @@ namespace SystemWidgetApp
                 MenuLanguage = "Language",
                 MenuTheme = "Theme", ThemeDark = "Dark", ThemeIvory = "Ivory",
                 MenuRestart = "Restart widget",
+                MenuOpenLog = "Open log",
                 MenuQuit = "Quit",
                 MenuUpdate = "Update available",
                 TipGpuPower = "GPU power: {0:0.0} W / {1:0.0} W ({2:0}%)\nGPU engine load: {3:0}%",
@@ -175,6 +176,7 @@ namespace SystemWidgetApp
                 MenuLanguage = "Langue",
                 MenuTheme = "Thème", ThemeDark = "Sombre", ThemeIvory = "Ivoire",
                 MenuRestart = "Redémarrer le widget",
+                MenuOpenLog = "Ouvrir le journal",
                 MenuQuit = "Quitter",
                 MenuUpdate = "Mise à jour disponible",
                 TipGpuPower = "Puissance GPU : {0:0.0} W / {1:0.0} W ({2:0} %)\nCharge du moteur GPU : {3:0} %",
@@ -202,6 +204,7 @@ namespace SystemWidgetApp
                 MenuLanguage = "Idioma",
                 MenuTheme = "Tema", ThemeDark = "Oscuro", ThemeIvory = "Marfil",
                 MenuRestart = "Reiniciar el widget",
+                MenuOpenLog = "Abrir el registro",
                 MenuQuit = "Salir",
                 MenuUpdate = "Actualización disponible",
                 TipGpuPower = "Potencia de la GPU: {0:0.0} W / {1:0.0} W ({2:0} %)\nCarga del motor gráfico: {3:0} %",
@@ -229,6 +232,7 @@ namespace SystemWidgetApp
                 MenuLanguage = "Sprache",
                 MenuTheme = "Design", ThemeDark = "Dunkel", ThemeIvory = "Elfenbein",
                 MenuRestart = "Widget neu starten",
+                MenuOpenLog = "Protokoll öffnen",
                 MenuQuit = "Beenden",
                 MenuUpdate = "Update verfügbar",
                 TipGpuPower = "GPU-Leistung: {0:0.0} W / {1:0.0} W ({2:0} %)\nGPU-Auslastung: {3:0} %",
@@ -274,7 +278,7 @@ namespace SystemWidgetApp
     public static class Updates
     {
         // Bump this when publishing.
-        public const string Version = "2026.09.13";
+        public const string Version = "2026.12.13";
 
         const string SourceUrl = "https://raw.githubusercontent.com/Defacedz/system-usage-widget/main/SystemWidget.cs";
         const string ArchiveUrl = "https://github.com/Defacedz/system-usage-widget/archive/refs/heads/main.zip";
@@ -357,6 +361,47 @@ namespace SystemWidgetApp
                 }
                 catch { }
             });
+        }
+    }
+
+    // Minimal log, English only, capped: the widget used to keep no trace at
+    // all, so an incident ("it froze at 100 % then came back") left nothing
+    // to look at. Only rare events are written - never one line per second.
+    public static class Log
+    {
+        public static string Path
+        {
+            get
+            {
+                return System.IO.Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                    "SystemWidget", "log.txt");
+            }
+        }
+
+        static readonly object Gate = new object();
+
+        public static void Write(string message)
+        {
+            try
+            {
+                lock (Gate)
+                {
+                    Directory.CreateDirectory(System.IO.Path.GetDirectoryName(Path));
+                    var info = new FileInfo(Path);
+                    if (info.Exists && info.Length > 128 * 1024)
+                    {
+                        string[] lines = File.ReadAllLines(Path);
+                        var keep = new string[lines.Length / 2];
+                        Array.Copy(lines, lines.Length - keep.Length, keep, 0, keep.Length);
+                        File.WriteAllLines(Path, keep);
+                    }
+                    File.AppendAllText(Path,
+                        DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture) +
+                        "  " + message + Environment.NewLine);
+                }
+            }
+            catch { }
         }
     }
 
@@ -490,19 +535,27 @@ namespace SystemWidgetApp
                     Arguments = "--query-gpu=utilization.gpu,memory.used,memory.total,power.draw,power.limit,temperature.gpu --format=csv,noheader,nounits",
                     UseShellExecute = false,
                     RedirectStandardOutput = true,
-                    RedirectStandardError = true,
+                    // stderr is never read: redirecting it only risked a full
+                    // pipe blocking nvidia-smi.
+                    RedirectStandardError = false,
                     CreateNoWindow = true,
                     WindowStyle = ProcessWindowStyle.Hidden
                 };
                 using (var process = Process.Start(start))
                 {
-                    raw = process.StandardOutput.ReadLine();
-                    if (!process.WaitForExit(3000))
+                    // The old code called ReadLine() first and WaitForExit(3000)
+                    // after: a hung nvidia-smi (common with the GPU at 100 %)
+                    // blocked on ReadLine forever and the 3-second limit never
+                    // applied. The read itself is now what gets the deadline.
+                    var line = process.StandardOutput.ReadLineAsync();
+                    if (!line.Wait(3000))
                     {
                         try { process.Kill(); } catch { }
                         snapshot.GpuDiag = "nvidia-smi did not answer within 3 s";
                         return;
                     }
+                    raw = line.Result;
+                    if (!process.WaitForExit(1000)) { try { process.Kill(); } catch { } }
                 }
             }
             catch (Exception e)
@@ -628,9 +681,88 @@ namespace SystemWidgetApp
             var snapshot = new Snapshot();
             snapshot.CpuPct = CpuUsage();
             ReadMemory(snapshot);
-            ReadGpu(snapshot);
+            KickGpu();
+            CopyGpu(snapshot);
             ReadCpuTemperature(snapshot);
             return snapshot;
+        }
+
+        // ---------- GPU, off the main reading path ----------
+        // nvidia-smi can take seconds to answer while the card is saturated.
+        // Read in line with CPU and RAM, it froze the whole widget until it
+        // replied. It now runs on its own worker: CPU and RAM refresh every
+        // second no matter what, and the GPU gauges show the latest answer -
+        // but never one older than GpuStaleSeconds: past that they show "--"
+        // with the reason, a stale number being worse than none.
+        const int GpuStaleSeconds = 5;
+        static readonly object GpuGate = new object();
+        static Snapshot _gpuLast;
+        static DateTime _gpuLastAt = DateTime.MinValue;
+        static string _gpuDiag;
+        static int _gpuBusy;
+        static bool _gpuStaleLogged;
+
+        static void KickGpu()
+        {
+            if (Interlocked.Exchange(ref _gpuBusy, 1) != 0) return;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                var reading = new Snapshot();
+                var clock = Stopwatch.StartNew();
+                try { ReadGpu(reading); }
+                catch (Exception e) { reading.GpuDiag = "nvidia-smi: " + e.Message; }
+                clock.Stop();
+                if (clock.ElapsedMilliseconds > 1500 || !reading.GpuAvailable)
+                    Log.Write("nvidia-smi took " + clock.ElapsedMilliseconds + " ms" +
+                              (reading.GpuAvailable ? "" : " - " + reading.GpuDiag));
+                lock (GpuGate)
+                {
+                    if (reading.GpuAvailable)
+                    {
+                        if (_gpuStaleLogged) Log.Write("nvidia-smi answering again");
+                        _gpuLast = reading;
+                        _gpuLastAt = DateTime.UtcNow;
+                        _gpuStaleLogged = false;
+                    }
+                    _gpuDiag = reading.GpuDiag;
+                }
+                Interlocked.Exchange(ref _gpuBusy, 0);
+            });
+        }
+
+        static void CopyGpu(Snapshot target)
+        {
+            lock (GpuGate)
+            {
+                bool fresh = _gpuLast != null &&
+                             (DateTime.UtcNow - _gpuLastAt).TotalSeconds <= GpuStaleSeconds;
+                if (!fresh)
+                {
+                    target.GpuAvailable = false;
+                    if (_gpuLast != null && !_gpuStaleLogged)
+                    {
+                        Log.Write("GPU gauges blanked: no answer from nvidia-smi for " +
+                                  GpuStaleSeconds + " s");
+                        _gpuStaleLogged = true;
+                    }
+                    target.GpuDiag = _gpuLast == null && _gpuDiag == null
+                        ? "waiting for nvidia-smi"
+                        : (_gpuDiag ?? ("no answer from nvidia-smi for " + GpuStaleSeconds + " s"));
+                    return;
+                }
+                Snapshot g = _gpuLast;
+                target.GpuAvailable = true;
+                target.GpuPowerPct = g.GpuPowerPct;
+                target.GpuWatts = g.GpuWatts;
+                target.GpuPowerLimit = g.GpuPowerLimit;
+                target.GpuLoadPct = g.GpuLoadPct;
+                target.GpuPowerKnown = g.GpuPowerKnown;
+                target.VramPct = g.VramPct;
+                target.VramUsedMb = g.VramUsedMb;
+                target.VramTotalMb = g.VramTotalMb;
+                target.VramKnown = g.VramKnown;
+                target.GpuTempC = g.GpuTempC;
+            }
         }
     }
 
@@ -1119,6 +1251,7 @@ namespace SystemWidgetApp
         }
 
         bool _menuOpen;
+        DateTime _lastTopLog = DateTime.MinValue;
 
         void AssertTopMost()
         {
@@ -1129,6 +1262,7 @@ namespace SystemWidgetApp
             {
                 _hiddenForFullScreen = hide;
                 Visibility = hide ? Visibility.Hidden : Visibility.Visible;
+                Log.Write(hide ? "hidden: full-screen app in front" : "shown again");
             }
             // Re-asserting topmost over a full-screen game can kick it out of
             // its display mode or stutter it, so we stop entirely while hidden.
@@ -1141,6 +1275,13 @@ namespace SystemWidgetApp
 
             SetWindowPos(_handle, NotTopMost, 0, 0, 0, 0, PositionFlags);
             SetWindowPos(_handle, TopMost, 0, 0, 0, 0, PositionFlags);
+            // Rate-limited: the taskbar can climb above us often, and one line
+            // per minute is enough to see whether that is what happened.
+            if ((DateTime.Now - _lastTopLog).TotalSeconds >= 60)
+            {
+                Log.Write("taskbar was above the widget - topmost re-asserted");
+                _lastTopLog = DateTime.Now;
+            }
         }
 
         void ApplyPosition()
@@ -1698,6 +1839,18 @@ namespace SystemWidgetApp
             };
             menu.Items.Add(restart);
 
+            var openLog = new MenuItem { Header = L.MenuOpenLog };
+            openLog.Click += delegate
+            {
+                try
+                {
+                    if (!File.Exists(Log.Path)) Log.Write("log opened (empty so far)");
+                    Process.Start("notepad.exe", "\"" + Log.Path + "\"");
+                }
+                catch { }
+            };
+            menu.Items.Add(openLog);
+
             menu.Items.Add(new Separator());
             var quit = new MenuItem { Header = L.MenuQuit };
             quit.Click += delegate { Close(); };
@@ -1731,7 +1884,18 @@ namespace SystemWidgetApp
 
             // .NET Framework defaults to protocols GitHub no longer accepts.
             ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
+            Log.Write("started " + Updates.Version);
+            // A real crash must leave a trace too: until now a dying widget
+            // was indistinguishable from one that had merely been hidden.
+            AppDomain.CurrentDomain.UnhandledException += delegate(object sender, UnhandledExceptionEventArgs e)
+            {
+                Log.Write("CRASH: " + e.ExceptionObject);
+            };
             var app = new Application();
+            app.DispatcherUnhandledException += delegate(object sender, DispatcherUnhandledExceptionEventArgs e)
+            {
+                Log.Write("CRASH (UI): " + e.Exception);
+            };
             app.Run(new MainWindow());
         }
     }
