@@ -278,7 +278,7 @@ namespace SystemWidgetApp
     public static class Updates
     {
         // Bump this when publishing.
-        public const string Version = "2026.12.16";
+        public const string Version = "2026.12.17";
 
         const string SourceUrl = "https://raw.githubusercontent.com/Defacedz/system-usage-widget/main/SystemWidget.cs";
         const string ArchiveUrl = "https://github.com/Defacedz/system-usage-widget/archive/refs/heads/main.zip";
@@ -1410,7 +1410,6 @@ namespace SystemWidgetApp
         }
 
         bool _menuOpen;
-        DateTime _fullScreenSince = DateTime.MinValue;
 
         // "process.exe / WindowClass" of the foreground window, for the log.
         static string ForegroundOwner()
@@ -1459,12 +1458,11 @@ namespace SystemWidgetApp
             // being captured (log, 2026-12-13: hidden for one second).
             if (fullScreen && IsCaptureTool(owner)) fullScreen = false;
 
-            // A full-screen window must stay in front for 2 s before the widget
-            // steps aside. Games stay for minutes; brief full-screen flashes
-            // no longer make it blink out.
-            if (!fullScreen) _fullScreenSince = DateTime.MinValue;
-            else if (_fullScreenSince == DateTime.MinValue) _fullScreenSince = DateTime.Now;
-            bool hide = fullScreen && (DateTime.Now - _fullScreenSince).TotalSeconds >= 2;
+            // Step aside at once. A 2-second grace period (2026.12.14) only
+            // left the widget sitting over every full-screen video and game
+            // for two seconds - the screenshot problem it aimed at is handled
+            // by the overlay list above.
+            bool hide = fullScreen;
 
             if (hide != _hiddenForFullScreen)
             {
